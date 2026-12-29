@@ -91,11 +91,20 @@ fun PracticeScreen(
         }
     }
 
+    var pendingMonitorPermission by remember { mutableStateOf(false) }
+
     val recordPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            viewModel.startRecording()
+            if (pendingMonitorPermission) {
+                pendingMonitorPermission = false
+                viewModel.setVoiceMonitoring(true)
+            } else {
+                viewModel.startRecording()
+            }
+        } else {
+            pendingMonitorPermission = false
         }
     }
 
@@ -504,24 +513,57 @@ fun PracticeScreen(
                         )
                     }
 
-                    // Voice Monitoring (OFF by default!)
+                    // Voice Monitoring (OFF by default! Streams live mic audio via AudioTrack when manually enabled)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Voice Monitoring (OFF by default)", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                text = "Kept off with Bluetooth speakers to prevent feedback howling.",
+                                text = if (state.recorder.isMonitoringActive)
+                                    "Live Voice Monitoring (ON)"
+                                else
+                                    "Live Voice Monitoring (OFF by default)",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Text(
+                                text = "Turn ON to hear your voice live through the speaker/headphones. Auto-mutes on feedback howling.",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         Switch(
                             checked = state.settings.voiceMonitoringEnabled,
-                            onCheckedChange = viewModel::setVoiceMonitoring
+                            onCheckedChange = { enable ->
+                                if (enable) {
+                                    val hasPerm = ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.RECORD_AUDIO
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    if (hasPerm) {
+                                        viewModel.setVoiceMonitoring(true)
+                                    } else {
+                                        pendingMonitorPermission = true
+                                        recordPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
+                                } else {
+                                    viewModel.setVoiceMonitoring(false)
+                                }
+                            }
                         )
+                    }
+
+                    if (state.settings.voiceMonitoringEnabled) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Monitor Vol", style = MaterialTheme.typography.labelMedium, modifier = Modifier.width(74.dp))
+                            Slider(
+                                value = state.monitorVolume,
+                                onValueChange = viewModel::setMonitorVolume,
+                                valueRange = 0.0f..1.0f,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
                 }
             }

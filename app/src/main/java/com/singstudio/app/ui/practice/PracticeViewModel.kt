@@ -42,7 +42,8 @@ data class PracticeUiState(
     val recorder: RecorderUiState = RecorderUiState(),
     val audioRoute: AudioRouteStatus = AudioRouteStatus(),
     val settings: StudioSettings = StudioSettings(),
-    val micSensitivity: Float = 1.0f,
+    val micSensitivity: Float = 1.2f,
+    val monitorVolume: Float = 0.65f,
     val loopSection: PracticeLoopSection = PracticeLoopSection(),
     val lyrics: List<LyricLine> = emptyList(),
     val infoMessage: String? = null
@@ -62,7 +63,8 @@ class PracticeViewModel @Inject constructor(
     private val activeMediaFlow = MutableStateFlow<MediaItem?>(null)
     private val ytStateFlow = MutableStateFlow(Triple(false, 0L, 0L))
     private val ytErrorFlow = MutableStateFlow<String?>(null)
-    private val micSensitivityFlow = MutableStateFlow(1.0f)
+    private val micSensitivityFlow = MutableStateFlow(1.2f)
+    private val monitorVolumeFlow = MutableStateFlow(0.65f)
     private val loopSectionFlow = MutableStateFlow(PracticeLoopSection())
     private val lyricsFlow = MutableStateFlow<List<LyricLine>>(emptyList())
     private val infoMsgFlow = MutableStateFlow<String?>(null)
@@ -76,6 +78,7 @@ class PracticeViewModel @Inject constructor(
         audioRoutingManager.routeStatus,
         settingsRepository.settingsFlow,
         micSensitivityFlow,
+        monitorVolumeFlow,
         loopSectionFlow,
         lyricsFlow,
         infoMsgFlow
@@ -90,10 +93,11 @@ class PracticeViewModel @Inject constructor(
         val route = values[5] as AudioRouteStatus
         val settings = values[6] as StudioSettings
         val micGain = values[7] as Float
-        val loop = values[8] as PracticeLoopSection
+        val monVol = values[8] as Float
+        val loop = values[9] as PracticeLoopSection
         @Suppress("UNCHECKED_CAST")
-        val lyrics = values[9] as List<LyricLine>
-        val msg = values[10] as String?
+        val lyrics = values[10] as List<LyricLine>
+        val msg = values[11] as String?
 
         PracticeUiState(
             activeMedia = media,
@@ -106,6 +110,7 @@ class PracticeViewModel @Inject constructor(
             audioRoute = route,
             settings = settings,
             micSensitivity = micGain,
+            monitorVolume = monVol,
             loopSection = loop,
             lyrics = lyrics,
             infoMessage = msg
@@ -125,6 +130,7 @@ class PracticeViewModel @Inject constructor(
                 feedbackEnabled = s.feedbackProtectionEnabled,
                 feedbackThresholdDbFs = s.feedbackThresholdDbFs
             )
+            vocalRecorder.setVoiceMonitoring(s.voiceMonitoringEnabled, monitorVolumeFlow.value)
         }
     }
 
@@ -209,11 +215,32 @@ class PracticeViewModel @Inject constructor(
 
     fun setVoiceMonitoring(enabled: Boolean) {
         viewModelScope.launch {
-            if (enabled && uiState.value.audioRoute.isBluetoothOutputConnected) {
-                infoMsgFlow.value = "Safety notice: Avoid enabling Voice Monitoring over a Bluetooth speaker to prevent loud howling feedback."
+            val s = uiState.value.settings
+            if (enabled) {
+                if (uiState.value.audioRoute.isBluetoothOutputConnected) {
+                    infoMsgFlow.value = "Live Voice Monitoring ON. Lower speaker volume if you hear echo or howling."
+                }
+                vocalRecorder.setVoiceMonitoring(true, monitorVolumeFlow.value)
+                if (!uiState.value.recorder.isRecording) {
+                    vocalRecorder.startMonitoringOnly(
+                        aecEnabled = s.aecEnabled,
+                        nsEnabled = s.noiseSuppressionEnabled,
+                        agcEnabled = s.agcEnabled
+                    ).onFailure { err ->
+                        infoMsgFlow.value = err.message ?: "Unable to start live voice monitoring."
+                    }
+                }
+            } else {
+                vocalRecorder.stopMonitoringOnly()
             }
             settingsRepository.updateVoiceMonitoring(enabled)
         }
+    }
+
+    fun setMonitorVolume(volume: Float) {
+        val clamped = volume.coerceIn(0f, 1f)
+        monitorVolumeFlow.value = clamped
+        vocalRecorder.setMonitorVolume(clamped)
     }
 
     fun setLoopPointA(positionMs: Long) {
