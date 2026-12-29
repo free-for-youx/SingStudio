@@ -47,6 +47,7 @@ data class CompletedRecording(
 data class RecorderUiState(
     val isRecording: Boolean = false,
     val isMonitoringActive: Boolean = false,
+    val isMonitorOutputReady: Boolean = false,
     val elapsedMs: Long = 0L,
     val currentAmplitude: Float = 0f,
     val waveform: List<Float> = List(48) { 0.06f },
@@ -116,48 +117,76 @@ class VocalRecorderEngine @Inject constructor(
         this.feedbackThresholdDbFs = feedbackThresholdDbFs.coerceIn(-24f, -1f)
     }
 
+    @Volatile
+    private var lastMonitorError: String? = null
+
     fun setVoiceMonitoring(enabled: Boolean, volume: Float = monitorVolume) {
         this.voiceMonitoringEnabled = enabled
         this.monitorVolume = volume.coerceIn(0.0f, 1.0f)
         if (!enabled) {
             releaseMonitorTrack()
+            lastMonitorError = null
         } else if (audioRecord != null && monitorTrack == null) {
             monitorTrack = createAndStartMonitorTrack()
         }
-        _state.value = _state.value.copy(isMonitoringActive = enabled && audioRecord != null)
+        _state.value = _state.value.copy(
+            isMonitoringActive = enabled && audioRecord != null,
+            isMonitorOutputReady = monitorTrack != null && monitorTrack?.state == AudioTrack.STATE_INITIALIZED,
+            errorMessage = if (enabled) lastMonitorError else null
+        )
     }
 
     fun setMonitorVolume(volume: Float) {
         this.monitorVolume = volume.coerceIn(0.0f, 1.0f)
     }
 
-    private fun createAndStartMonitorTrack(): AudioTrack? = runCatching {
-        val minOutBuffer = AudioTrack.getMinBufferSize(
-            sampleRate,
-            AudioFormat.CHANNEL_OUT_MONO,
-            audioFormat
-        ).coerceAtLeast(4096)
+    private fun createAndStartMonitorTrack(minRequiredBytes: Int = 8192): AudioTrack? {
+        return try {
+            val minOutBuffer = AudioTrack.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_OUT_MONO,
+                audioFormat
+            )
+            if (minOutBuffer <= 0) {
+                lastMonitorError = "AudioTrack not supported at 44.1 kHz (code $minOutBuffer)."
+                return null
+            }
+            val safeBufferSize = maxOf(minOutBuffer * 2, minRequiredBytes * 2, 16384)
 
-        AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setSampleRate(sampleRate)
-                    .setEncoding(audioFormat)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build()
-            )
-            .setBufferSizeInBytes(minOutBuffer)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-            .build()
-            .also { it.play() }
-    }.getOrNull()
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setSampleRate(sampleRate)
+                        .setEncoding(audioFormat)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(safeBufferSize)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
+                .build()
+
+            if (track.state != AudioTrack.STATE_INITIALIZED) {
+                track.release()
+                lastMonitorError = "Speaker output AudioTrack failed to initialize."
+                return null
+            }
+
+            track.setVolume(AudioTrack.getMaxVolume())
+            track.play()
+            lastMonitorError = null
+            track
+        } catch (t: Throwable) {
+            lastMonitorError = "Speaker output error: ${t.localizedMessage ?: t.javaClass.simpleName}"
+            null
+        }
+    }
 
     private fun releaseMonitorTrack() {
         val track = monitorTrack
@@ -273,8 +302,13 @@ class VocalRecorderEngine @Inject constructor(
         maxDbFs = -60f
         feedbackEngine.reset()
 
+        var nextMonitorRetryMs = 0L
+
         if (voiceMonitoringEnabled) {
-            monitorTrack = createAndStartMonitorTrack()
+            monitorTrack = createAndStartMonitorTrack(bufferSize)
+            if (monitorTrack == null) {
+                nextMonitorRetryMs = System.currentTimeMillis() + 2000L
+            }
         }
 
         recorder.startRecording()
@@ -283,9 +317,11 @@ class VocalRecorderEngine @Inject constructor(
         _state.value = RecorderUiState(
             isRecording = isRecordingFile,
             isMonitoringActive = voiceMonitoringEnabled,
+            isMonitorOutputReady = monitorTrack != null,
             elapsedMs = 0L,
             waveform = initialBars.toList(),
-            effectSupport = AudioEffectSupport()
+            effectSupport = AudioEffectSupport(),
+            errorMessage = lastMonitorError
         )
 
         recordJob = scope.launch {
@@ -326,17 +362,45 @@ class VocalRecorderEngine @Inject constructor(
                     }
 
                     // Live Voice Monitoring output (strictly OFF by default; auto-muted on feedback)
+                    var writeError: String? = lastMonitorError
                     if (voiceMonitoringEnabled) {
-                        val track = monitorTrack ?: createAndStartMonitorTrack().also { monitorTrack = it }
+                        val now = System.currentTimeMillis()
+                        var track = monitorTrack
+                        if (track == null && now >= nextMonitorRetryMs) {
+                            track = createAndStartMonitorTrack(bufferSize)
+                            monitorTrack = track
+                            if (track == null) {
+                                nextMonitorRetryMs = now + 2000L
+                            }
+                            writeError = lastMonitorError
+                        }
                         if (track != null && !alert.isAutoMuted) {
+                            if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                                runCatching { track.play() }
+                            }
                             val monVol = monitorVolume
                             for (i in 0 until readCount) {
                                 monitorBuffer[i] = (processedBuffer[i] * monVol).toInt()
                                     .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
                                     .toShort()
                             }
-                            track.write(monitorBuffer, 0, readCount, AudioTrack.WRITE_NON_BLOCKING)
+                            val written = track.write(
+                                monitorBuffer,
+                                0,
+                                readCount,
+                                AudioTrack.WRITE_BLOCKING
+                            )
+                            if (written < 0) {
+                                writeError = "Speaker output write error ($written)."
+                                lastMonitorError = writeError
+                                if (written == AudioTrack.ERROR_DEAD_OBJECT) {
+                                    releaseMonitorTrack()
+                                    nextMonitorRetryMs = now + 1000L
+                                }
+                            }
                         }
+                    } else {
+                        writeError = null
                     }
 
                     val rmsNorm = (sqrt(sumSquares / readCount.toDouble()) / 10000.0)
@@ -353,7 +417,8 @@ class VocalRecorderEngine @Inject constructor(
                         waveform = initialBars.toList(),
                         feedbackAlert = alert,
                         isMonitoringActive = voiceMonitoringEnabled,
-                        errorMessage = null
+                        isMonitorOutputReady = monitorTrack != null,
+                        errorMessage = writeError
                     )
                 } else if (readCount < 0) {
                     _state.value = _state.value.copy(

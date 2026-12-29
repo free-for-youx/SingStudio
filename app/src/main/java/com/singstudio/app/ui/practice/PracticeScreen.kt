@@ -169,6 +169,25 @@ fun PracticeScreen(
             FeedbackAlertBanner(alert = state.recorder.feedbackAlert)
         }
 
+        // Live Recorder / Speaker Output Error Banner
+        state.recorder.errorMessage?.let { err ->
+            item {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = StudioRecordRed.copy(alpha = 0.16f),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, StudioRecordRed.copy(alpha = 0.6f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = StudioRecordRed,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                    )
+                }
+            }
+        }
+
         // Player Surface (YouTube IFrame OR Local Media3 Video/Audio)
         item {
             when {
@@ -463,10 +482,10 @@ fun PracticeScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = "AEC:${if (state.recorder.effectSupport.aecSupported) "ON" else "N/A"} " +
-                                "NS:${if (state.recorder.effectSupport.nsSupported) "ON" else "N/A"}",
+                            text = "Out:${if (state.recorder.isMonitorOutputReady) "READY" else "OFF"} • " +
+                                "AEC:${if (state.recorder.effectSupport.aecSupported) "ON" else "N/A"}",
                             style = MaterialTheme.typography.labelMedium,
-                            color = StudioSecondary
+                            color = if (state.recorder.isMonitorOutputReady) StudioSecondary else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
 
