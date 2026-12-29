@@ -45,7 +45,7 @@ class RecordingsViewModel @Inject constructor(
             recordings = list,
             playingFilePath = playback.loadedUri?.removePrefix("file://"),
             isPlaying = playback.isPlaying,
-            statusMessage = status
+            statusMessage = status ?: playback.errorMessage
         )
     }.stateIn(
         scope = viewModelScope,
@@ -54,11 +54,19 @@ class RecordingsViewModel @Inject constructor(
     )
 
     fun togglePlayRecording(take: RecordingTake) {
-        val fileUri = Uri.fromFile(File(take.filePath)).toString()
+        val file = File(take.filePath)
+        if (!file.exists() || file.length() <= 44L) {
+            statusFlow.value = "Recording file is missing or empty."
+            return
+        }
+        val fileUri = Uri.fromFile(file).toString()
         val current = playerController.state.value
         if (current.loadedUri == fileUri && current.isPlaying) {
             playerController.pause()
         } else {
+            if (current.volume < 0.2f) {
+                playerController.setVolume(1.0f)
+            }
             playerController.loadUri(fileUri, autoPlay = true)
         }
     }

@@ -92,6 +92,9 @@ class LocalMediaPlayerController @Inject constructor(
 
     fun loadUri(uriString: String, autoPlay: Boolean = false) {
         if (_state.value.loadedUri == uriString && player.playbackState != Player.STATE_IDLE) {
+            if (player.playbackState == Player.STATE_ENDED) {
+                player.seekTo(0L)
+            }
             if (autoPlay) play()
             return
         }
@@ -110,7 +113,12 @@ class LocalMediaPlayerController @Inject constructor(
     }
 
     fun play() {
-        audioRoutingManager.requestPlaybackAudioFocus { pause() }
+        // ExoPlayer already handles audio focus natively (handleAudioFocus = true).
+        // Calling a second AudioFocusRequest here would immediately trigger AUDIOFOCUS_LOSS
+        // and pause ExoPlayer right after play() starts.
+        if (player.playbackState == Player.STATE_ENDED) {
+            player.seekTo(0L)
+        }
         player.play()
     }
 
